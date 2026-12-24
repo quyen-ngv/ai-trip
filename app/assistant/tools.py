@@ -134,6 +134,24 @@ TRIP_TOOLS = [
         "The places in this trip ranked by how popular they are with app travellers (trips that plan them, "
         "check-ins there): 'which of our stops are the famous ones / most visited'.",
         {}),
+    _fn("optimize_trip",
+        "Re-orders and re-times this trip's stops so the days travel less ('tối ưu lịch trình', 'sắp xếp lại cho đỡ "
+        "đi lại', 'optimise my route'). Returns km before/after, the changes, and the credit cost of the card. "
+        "Transport, stays, bookings, events, backups, done stops, pinned stops and past days never move.",
+        {"day_number": {"type": "integer", "description": "Only this day; omit for the whole trip."},
+         "keep_activity_ids": {"type": "array", "items": {"type": "string"},
+                               "description": "Activity ids the user wants left as they are this time."},
+         "keep_days": {"type": "array", "items": {"type": "integer"},
+                       "description": "Day numbers the user wants left as they are."},
+         "fit_wishlist": {"type": "boolean",
+                          "description": "Also put the trip's wish-list places ('Muốn đi') on the days they fit."},
+         "fill_gaps": {"type": "boolean",
+                       "description": "Also list the holes: free time of 90+ minutes, empty days, lunch or dinner with no place to eat."},
+         "fills": {"type": "array", "maxItems": 12,
+                   "description": "Catalogue places to put in holes, checked and scheduled (60 minutes each).",
+                   "items": {"type": "object", "properties": {
+                       "day": {"type": "integer"}, "start_time": {"type": "string", "description": "HH:MM"},
+                       "place_id": {"type": "string"}}, "required": ["day", "start_time", "place_id"]}}}),
     _fn("get_budget",
         "The trip's money so far in its currency: budget, spent, remaining, spent by category, estimates of planned "
         "activities, and the asker's own share. For 'how much have we spent / are we over budget'.",
@@ -150,7 +168,7 @@ DIRECT_TOOLS = TRIP_TOOLS + [
     _fn("get_trip", "Days and activities of one of the user's trips.", {"trip_id": {"type": "string"}}, ["trip_id"]),
 ]
 # In the 1:1 chat these read a trip the user names.
-_NEEDS_TRIP = {"get_budget", "get_trip_checkins", "rank_trip_places", "list_expenses"}
+_NEEDS_TRIP = {"get_budget", "get_trip_checkins", "rank_trip_places", "list_expenses", "optimize_trip"}
 DIRECT_TOOLS = [t for t in DIRECT_TOOLS if t["function"]["name"] not in _NEEDS_TRIP] + [
     _fn("get_budget", "Budget, spending by category and the user's own share for one of their trips.",
         {"trip_id": {"type": "string"}}, ["trip_id"]),
@@ -160,6 +178,19 @@ DIRECT_TOOLS = [t for t in DIRECT_TOOLS if t["function"]["name"] not in _NEEDS_T
         {"trip_id": {"type": "string"}}, ["trip_id"]),
     _fn("list_expenses", "Logged expenses of one of the user's trips (ids for EDIT_EXPENSE / REMOVE_EXPENSE).",
         {"trip_id": {"type": "string"}, "query": {"type": "string"}}, ["trip_id"]),
+    _fn("optimize_trip", "Re-order and re-time one of the user's trips so the days travel less (OPTIMIZE_PLAN card).",
+        {"trip_id": {"type": "string"}, "day_number": {"type": "integer", "description": "Only this day."},
+         "keep_activity_ids": {"type": "array", "items": {"type": "string"}},
+         "keep_days": {"type": "array", "items": {"type": "integer"}},
+         "fit_wishlist": {"type": "boolean"},
+         "fill_gaps": {"type": "boolean",
+                       "description": "Also list the holes: free time of 90+ minutes, empty days, lunch or dinner with no place to eat."},
+         "fills": {"type": "array", "maxItems": 12,
+                   "description": "Catalogue places to put in holes, checked and scheduled (60 minutes each).",
+                   "items": {"type": "object", "properties": {
+                       "day": {"type": "integer"}, "start_time": {"type": "string", "description": "HH:MM"},
+                       "place_id": {"type": "string"}}, "required": ["day", "start_time", "place_id"]}}},
+        ["trip_id"]),
 ]
 
 # "Near me" exists only in the 1:1 chat: the app sends the asker's device position with the
@@ -228,7 +259,7 @@ STEP_KEYS = {
     "travel_time": "travel_time", "list_my_trips": "my_trips", "get_trip": "trip_details",
     "web_search": "web_search", "read_url": "read_page", "get_budget": "budget", "list_expenses": "budget", "search_public_trips": "public_trips",
     "get_place_community": "place_community", "get_trip_checkins": "trip_checkins",
-    "rank_trip_places": "trip_place_ranking", "explore_destinations": "destinations",
+    "rank_trip_places": "trip_place_ranking", "optimize_trip": "trip_optimize", "explore_destinations": "destinations",
     "get_destination_guide": "destination_guide",
 }
 

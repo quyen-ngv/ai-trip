@@ -16,8 +16,10 @@ A plan copied from the user's own photo or text is theirs: the caller skips thes
 from __future__ import annotations
 
 import re
+from datetime import date, timedelta
 from typing import Any
 
+from ..geo import WEEKDAYS, hours_summary, open_windows
 from ..itinerary import MEAL_DEFAULT_START, MEAL_WINDOWS
 from .prompts import fold
 
@@ -50,7 +52,9 @@ _TIME = re.compile(r"^(\d{1,2}):(\d{2})")
 _MEAL_MARGIN = {"BREAKFAST": 15, "LUNCH": 60, "DINNER": 60}
 MAX_GAPS = 8
 # Gaps worth a model round on their own; the others are only added to a message sent anyway.
-_REPAIR_KINDS = {"NO_MEAL", "SNACK_AS_MEAL", "MEAL_UNLINKED", "NO_STAY", "OVERLAP"}
+_REPAIR_KINDS = {"NO_MEAL", "SNACK_AS_MEAL", "MEAL_UNLINKED", "NO_STAY", "OVERLAP", "CLOSED"}
+# A stop that finds its place open for less than this has come at the wrong time.
+_MIN_OPEN_MINUTES = 30
 
 
 def _minutes(value: Any) -> int | None:
@@ -66,17 +70,21 @@ def _words(name: Any, drop: set[str] | None = None) -> set[str]:
 
 
 def collect_place_rows(result: Any, rows: dict[str, dict]) -> None:
-    """Remember every catalogue place a tool result shows: id -> {name, kind, types}."""
+    """Remember every catalogue place a tool result shows: id -> {name, kind, types, openHours}.
+    `openHours` (the whole week) is for the closed-stop check only, so it is taken out of the
+    result here: the model reads the short `hours` text and does not pay for a week per row."""
     if isinstance(result, list):
         for item in result:
             collect_place_rows(item, rows)
         return
     if not isinstance(result, dict):
         return
+    week = result.pop("openHours", None)
     ident, name = result.get("id"), result.get("name") or result.get("title")
     if isinstance(ident, str) and name and result.get("kind") in ("food", "sight", "stay"):
         rows[ident] = {"name": str(name), "kind": result["kind"],
-                       "types": [str(t) for t in result.get("types") or []]}
+                       "types": [str(t) for t in result.get("types") or []],
+                       "openHours": week if isinstance(week, dict) else None}
     for value in result.values():
         if isinstance(value, (dict, list)):
             collect_place_rows(value, rows)
@@ -186,9 +194,29 @@ def _owed(meal: str, first: int, last: int) -> bool:
     return first <= hour <= last
 
 
-def plan_gaps(plan: dict, rows: dict[str, dict], new_trip: bool) -> list[dict]:
-    """What the plan lacks, most important first, at most MAX_GAPS. `rows`: this turn's places."""
+def _first_day(value: Any) -> date | None:
+    try:
+        return date.fromisoformat(str(value)[:10]) if value else None
+    except ValueError:
+        return None
+
+
+def _closed_at(row: dict | None, start: int | None, weekdays: list[str]) -> bool:
+    """Whether the place is known to be closed at `start` on every one of `weekdays`."""
+    if not row or start is None:
+        return False
+    for weekday in weekdays:
+        windows = open_windows(row.get("openHours"), weekday)
+        if windows is None or any(s <= start and start + _MIN_OPEN_MINUTES <= e for s, e in windows):
+            return False
+    return True
+
+
+def plan_gaps(plan: dict, rows: dict[str, dict], new_trip: bool, trip_start: Any = None) -> list[dict]:
+    """What the plan lacks, most important first, at most MAX_GAPS. `rows`: this turn's places.
+    `trip_start`: day 1 of the trip a PLAN_DAYS plan belongs to; a new trip carries its own."""
     gaps: list[dict] = []
+    first_date = _first_day(plan.get("startDate") if new_trip else trip_start)
     days = sorted((d for d in plan.get("days") or [] if isinstance(d, dict)), key=lambda d: d.get("dayNumber") or 0)
     seen_places: dict[str, int] = {}
     covered_nights: set[int] = set()
@@ -230,6 +258,13 @@ def plan_gaps(plan: dict, rows: dict[str, dict], new_trip: bool) -> list[dict]:
             if before[1] is not None and after[0] < before[1] - 5 and not a.get("stay") and not b.get("stay"):
                 gaps.append({"kind": "OVERLAP", "day": number, "name": f"{a.get('name')} / {b.get('name')}"})
                 break
+        # No date yet: only a place closed at that hour the whole week long is wrong for sure.
+        weekdays = [WEEKDAYS[(first_date + timedelta(days=number - 1)).weekday()]] if first_date and number else WEEKDAYS
+        for item in stops:
+            row = rows.get(str(item.get("placeId")))
+            if not item.get("stay") and _closed_at(row, _minutes(item.get("startTime")), weekdays):
+                gaps.append({"kind": "CLOSED", "day": number, "name": item.get("name"), "at": item.get("startTime"),
+                             "hours": hours_summary(row["openHours"], weekdays).removeprefix("daily ")})
         for item in stops:
             if item.get("stay"):
                 until = item.get("untilDay") or number + 1
@@ -251,7 +286,7 @@ def plan_gaps(plan: dict, rows: dict[str, dict], new_trip: bool) -> list[dict]:
             for kind, day in (("NO_ARRIVAL_LEG", days[0]), ("NO_RETURN_LEG", days[-1])):
                 if not any(i.get("transportMode") for i in day.get("items") or [] if isinstance(i, dict)):
                     gaps.append({"kind": kind, "day": day.get("dayNumber") or 0})
-    order = {"NO_MEAL": 0, "SNACK_AS_MEAL": 1, "NO_STAY": 2, "MEAL_UNLINKED": 3, "OVERLAP": 4}
+    order = {"NO_MEAL": 0, "SNACK_AS_MEAL": 1, "NO_STAY": 2, "CLOSED": 3, "MEAL_UNLINKED": 4, "OVERLAP": 5}
     gaps.sort(key=lambda g: (order.get(g["kind"], 9), g["day"]))
     return gaps[:MAX_GAPS]
 
@@ -286,6 +321,9 @@ def repair_message(gaps: list[dict]) -> str:
                          "check-out day), or extend the existing stay's untilDay.")
         elif gap["kind"] == "OVERLAP":
             lines.append(f"- Day {day}: {gap['name']} overlap in time. Give each its own slot with the ride between.")
+        elif gap["kind"] == "CLOSED":
+            lines.append(f"- Day {day}: '{gap['name']}' is closed at {gap['at']} (its hours: {gap['hours']}). Move it to "
+                         "a time it is open, trading slots with another stop if needed, or use another place that is open.")
         elif gap["kind"] == "REPEATED_PLACE":
             lines.append(f"- Day {day}: '{gap['name']}' is already on another day. Use a different place.")
         elif gap["kind"] == "NO_ARRIVAL_LEG":

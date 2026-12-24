@@ -289,3 +289,55 @@ def test_planner_stay_reaches_the_item():
         {"placeId": IDS["Quán 2"], "start": "18:30", "end": "19:30", "description": "Tối."},
     ])
     assert items[0]["_stay"] == (30, 45) and "_stay" not in items[1]
+
+
+# ---------------------------------------------------------------- opening hours (2026-09-08 is a Tuesday)
+
+def week(tuesday):
+    return {"Tuesday": [tuesday]}
+
+
+def run_with(rows, stops):
+    ai = {"tripDescription": "", "days": [{"dayNumber": 1, "stops": stops}]}
+    items, _, notes = materialize(ai, rows, [1], [date(2026, 9, 8)], "BALANCED", "vi", set(), fill_missing_meals=False)
+    return {i["name"]: (i["startTime"][:5], i["endTime"][:5]) for i in items}, notes
+
+
+def test_a_closed_stop_moves_to_the_nearest_open_gap():
+    museum = row(50, "CULTURE_AND_HERITAGE", openHours=week("9 AM–5 PM"))
+    placed, notes = run_with([museum], [{"placeId": museum["id"], "start": "08:00", "end": "09:30"}])
+    assert placed == {"Điểm 50": ("09:00", "10:30")} and "moved to 09:00" in notes[0]
+
+
+def test_two_sights_trade_slots_when_that_opens_both():
+    night = row(51, "CULTURE_AND_HERITAGE", openHours=week("5 PM–11 PM"))
+    day = row(52, "CULTURE_AND_HERITAGE", openHours=week("7 AM–8 PM"))
+    placed, _ = run_with([night, day], [{"placeId": night["id"], "start": "09:00", "end": "10:30"},
+                                        {"placeId": day["id"], "start": "18:00", "end": "19:30"}])
+    assert placed == {"Điểm 52": ("09:00", "10:30"), "Điểm 51": ("18:00", "19:30")}
+
+
+def test_a_place_closed_all_day_gives_way_to_an_open_one_or_goes():
+    shut = row(53, "CULTURE_AND_HERITAGE", openHours=week("Closed"))
+    unknown = row(54, "CULTURE_AND_HERITAGE")
+    open_one = row(55, "CULTURE_AND_HERITAGE", openHours=week("8 AM–6 PM"))
+    stops = [{"placeId": shut["id"], "start": "09:00", "end": "10:30"}]
+    placed, _ = run_with([shut, unknown, open_one], stops)
+    assert placed == {"Điểm 55": ("09:00", "10:30")}
+    assert run_with([shut, unknown], stops)[0] == {}
+
+
+def test_unknown_hours_and_a_short_overrun_change_nothing():
+    unknown = row(56, "CULTURE_AND_HERITAGE")
+    closing = row(57, "CULTURE_AND_HERITAGE", openHours=week("8 AM–5 PM"))
+    placed, notes = run_with([unknown, closing], [{"placeId": unknown["id"], "start": "08:00", "end": "09:00"},
+                                                  {"placeId": closing["id"], "start": "15:45", "end": "17:15"}])
+    assert placed == {"Điểm 56": ("08:00", "09:00"), "Điểm 57": ("15:45", "17:15")} and notes == []
+
+
+def test_an_added_meal_is_never_at_a_closed_venue():
+    shut = row(60, "FOOD_AND_DRINK", openHours=week("5 PM–10 PM"), reviewRating=5.0, reviewCount=9000)
+    lunch = row(61, "FOOD_AND_DRINK", openHours=week("10 AM–9 PM"))
+    ai = {"days": [{"dayNumber": 1, "stops": []}]}
+    items, _, _ = materialize(ai, [shut, lunch], [1], [date(2026, 9, 8)], "BALANCED", "vi", set())
+    assert {i["name"]: i["_slot"] for i in items} == {"Quán 61": "LUNCH", "Quán 60": "DINNER"}

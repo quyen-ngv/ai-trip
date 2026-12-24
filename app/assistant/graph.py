@@ -58,6 +58,8 @@ MAX_PAGE_READS = 2
 BUDGET_USED = "Tool budget used up: write the final JSON answer now with what you have."
 # Rounds the model may still ask for tools after the budget is spent before the turn ends anyway.
 MAX_OVER_BUDGET_ROUNDS = 2
+# How much more output room an answer cut at the limit gets on its one retry.
+LENGTH_RETRY_FACTOR = 2
 MAX_ACTIONS = 3
 MAX_CARDS = 6
 MAX_DESTINATIONS = 4
@@ -70,7 +72,7 @@ MAX_MEMORY_CHARS = 1500
 MAX_TITLE_CHARS = 80
 MAX_PROFILE_CHARS = 1000
 # A map place (`mapPlace`, MapPlaceRef in Java) as Java accepts it.
-MAP_PROVIDERS = ("GOONG", "MAPBOX")
+MAP_PROVIDERS = ("GOOGLE", "GOONG", "MAPBOX")
 MAP_PLACE_ID_CHARS = 255
 MAP_NAME_CHARS = 200
 MAP_ADDRESS_CHARS = 300
@@ -83,7 +85,7 @@ MAP_PLACE_ACTIONS = ("ADD", "REPLACE")
 TOOL_LIMITS = {"get_weather": 1, "get_place_community": 2, "get_place_details": 8, "travel_time": 12,
                "search_places": 14, "explore_destinations": 1, "get_destination_guide": 2, "get_local_dishes": 1,
                "search_events": 2, "search_meetups": 1, "search_public_trips": 2, "get_budget": 1,
-               "get_trip_checkins": 1, "rank_trip_places": 1, "list_my_trips": 1, "get_trip": 2}
+               "get_trip_checkins": 1, "rank_trip_places": 1, "optimize_trip": 3, "list_my_trips": 1, "get_trip": 2}
 TOOL_LIMIT_DEFAULT = 3
 # Batch tools: (list argument, per-item argument built from it, cap). One model round, the Java
 # calls run at once, one tool call against the budget.
@@ -110,8 +112,8 @@ _DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _TIME = re.compile(r"([01]\d|2[0-3]):[0-5]\d")
 PROPOSAL_ACTIONS = ("ADD", "MOVE", "UPDATE_TIME", "REMOVE", "REPLACE",
                     "ADD_DAYS", "PREPEND_DAYS", "REMOVE_DAYS", "SWAP_DAYS", "SHIFT_DATES",
-                    "INSERT_DAYS", "MOVE_DAY", "EDIT_TRIP", "EDIT_ACTIVITY", "NEW_ACTIVITY", "ADD_EXPENSE", "EDIT_EXPENSE",
-                    "REMOVE_EXPENSE", "ADD_NOTE", "ADD_GUEST", "NEW_TRIP", "PLAN_DAYS")
+                    "INSERT_DAYS", "MOVE_DAY", "DUPLICATE_DAY", "EDIT_TRIP", "EDIT_ACTIVITY", "NEW_ACTIVITY", "ADD_EXPENSE", "EDIT_EXPENSE",
+                    "REMOVE_EXPENSE", "ADD_NOTE", "ADD_GUEST", "NEW_TRIP", "PLAN_DAYS", "OPTIMIZE_PLAN")
 MAX_PROPOSALS = 10
 # A planned trip (NEW_TRIP) or the days of one (PLAN_DAYS); Java checks every value again.
 PLAN_ACTIONS = ("NEW_TRIP", "PLAN_DAYS")
@@ -136,9 +138,13 @@ _CHANGE_FIELDS = {
     "EDIT_EXPENSE": ("amount", "category", "description", "date", "paidBy"),
     "ADD_NOTE": ("content",),
     "ADD_GUEST": ("guestName",),
+    # What one optimisation run leaves alone; Java recomputes the changes themselves.
+    "OPTIMIZE_PLAN": ("keepActivityIds", "keepDays", "fitWishlist", "fillGaps", "fills"),
 }
+# Fields that are a list of ids (or day numbers), not a scalar.
+_LIST_FIELDS = ("splitWith", "keepActivityIds", "keepDays")
 # Changes to the days themselves go first (Java keeps one and the adds it needs).
-_DAY_CHANGES = ("PREPEND_DAYS", "REMOVE_DAYS", "SWAP_DAYS", "SHIFT_DATES", "INSERT_DAYS", "MOVE_DAY", "ADD_DAYS")
+_DAY_CHANGES = ("PREPEND_DAYS", "REMOVE_DAYS", "SWAP_DAYS", "SHIFT_DATES", "INSERT_DAYS", "MOVE_DAY", "DUPLICATE_DAY", "ADD_DAYS")
 
 
 class State(TypedDict, total=False):
@@ -395,7 +401,14 @@ def _salvage_answer(text: str) -> dict | None:
         answer, _ = json.JSONDecoder(strict=False).raw_decode(text, match.end())
     except ValueError:
         return None
-    return {"answer": answer} if isinstance(answer, str) and answer.strip() else None
+    if not (isinstance(answer, str) and answer.strip()):
+        return None
+    # Everything after the answer is gone, proposals included: the reader gets the words but no
+    # Apply button. Logged so a "Pengoo said it changed the plan but there is nothing to apply"
+    # report can be matched to a truncated answer.
+    logger.warning("assistant answer JSON cut off: kept the answer text, lost the rest "
+                   "(%d chars, proposals in the lost part: %s)", len(text), '"proposals"' in text)
+    return {"answer": answer}
 
 
 # Words that say what a place is rather than which one it is. A name reduced to nothing but these
@@ -557,7 +570,7 @@ def balance_bold(text: str) -> str:
 
 def clean_changes(action: str, raw) -> dict:
     """The fields a trip-information proposal sets: only the names its action takes, scalars (or
-    a list of ids for `splitWith`), strings cut to 2000 characters."""
+    a list of ids for `splitWith` / `keepActivityIds` / `keepDays`), strings cut to 2000 characters."""
     fields = _CHANGE_FIELDS.get(action)
     if not fields or not isinstance(raw, dict):
         return {}
@@ -566,7 +579,12 @@ def clean_changes(action: str, raw) -> dict:
         value = raw.get(key)
         if value is None or value == "":
             continue
-        if key == "splitWith":
+        if key == "fills":
+            out[key] = _clean_fills(value)
+            if not out[key]:
+                del out[key]
+            continue
+        if key in _LIST_FIELDS:
             if isinstance(value, list):
                 ids = [str(v)[:64] for v in value if isinstance(v, (str, int)) and str(v).strip()][:30]
                 if ids:
@@ -576,6 +594,22 @@ def clean_changes(action: str, raw) -> dict:
             out[key] = value
         elif isinstance(value, str):
             out[key] = value.strip()[:2000]
+    return out
+
+
+def _clean_fills(value) -> list:
+    """OPTIMIZE_PLAN fills: at most 12 {day, startTime, placeId}; Java checks each place and hour."""
+    if not isinstance(value, list):
+        return []
+    out = []
+    for item in value[:12]:
+        if not isinstance(item, dict):
+            continue
+        day = _bounded_int(item.get("day", item.get("dayNumber")), 1, 400)
+        start = _hhmm(item.get("startTime", item.get("start_time")))
+        place = str(item.get("placeId", item.get("place_id")) or "").strip()[:64]
+        if day and start and place and not place.startswith("map:"):
+            out.append({"day": day, "startTime": start, "placeId": place})
     return out
 
 
@@ -727,7 +761,8 @@ def clean_plan(raw: Any, map_rows: dict[str, dict] | None = None,
     return plan
 
 
-def plan_gaps_of(final: dict, map_rows: dict[str, dict] | None, place_rows: dict[str, dict]) -> list[dict]:
+def plan_gaps_of(final: dict, map_rows: dict[str, dict] | None, place_rows: dict[str, dict],
+                 trip_start: Any = None) -> list[dict]:
     """What the plans of an answer still lack (see plan_check). A plan the model marked as the
     user's own (`fromUser`: copied from their photo or text) is not judged."""
     gaps: list[dict] = []
@@ -739,7 +774,7 @@ def plan_gaps_of(final: dict, map_rows: dict[str, dict] | None, place_rows: dict
             continue
         plan = clean_plan(raw, map_rows, place_rows, quiet=True)
         if plan:
-            gaps += plan_check.plan_gaps(plan, place_rows, item.get("action") == "NEW_TRIP")
+            gaps += plan_check.plan_gaps(plan, place_rows, item.get("action") == "NEW_TRIP", trip_start)
     return gaps[:plan_check.MAX_GAPS]
 
 
@@ -785,6 +820,9 @@ def clean_reply(final: dict, allowed_places: set[str], usage: dict,
             places.append({"placeId": place_id, "note": note})
     proposals = []
     for item in final.get("proposals") or []:
+        if not (isinstance(item, dict) and item.get("action") in PROPOSAL_ACTIONS):
+            logger.warning("assistant proposal dropped: unknown action %r",
+                           item.get("action") if isinstance(item, dict) else item)
         if isinstance(item, dict) and item.get("action") in PROPOSAL_ACTIONS:
             proposal = {key: item.get(key) for key in ("action", "tripId", "dayNumber", "toDayNumber", "days",
                                                        "startDate", "startTime", "endTime", "placeId", "activityId",
@@ -800,6 +838,7 @@ def clean_reply(final: dict, allowed_places: set[str], usage: dict,
             if item.get("action") in PLAN_ACTIONS:
                 plan = clean_plan(item.get("plan"), map_rows, place_rows)
                 if plan is None:
+                    logger.warning("assistant proposal dropped: %s without a usable plan", item.get("action"))
                     continue
                 proposal["plan"] = plan
             for key in ("startTime", "endTime"):
@@ -1012,6 +1051,19 @@ def build_graph(turn: dict, java: JavaGateway, model: ChatModel):
         usage = dict(state.get("usage") or {"input": 0, "output": 0})
         usage["input"] += reply["_usage"]["input"]
         usage["output"] += reply["_usage"]["output"]
+        if reply.get("finish_reason") == "length" and not reply.get("tool_calls"):
+            # Cut at the output limit: the tail of the JSON, where the proposals are, is gone, and
+            # the reader would get "the plan is ready" with nothing to apply. Asked once more with
+            # room to finish; if that fails or is cut too, the cut answer is used as before.
+            logger.warning("assistant turn %s: answer cut at %d output tokens, asking again with %d",
+                           turn.get("turnId"), max_output, max_output * LENGTH_RETRY_FACTOR)
+            longer = await model.complete(history, tools, max_tokens=max_output * LENGTH_RETRY_FACTOR,
+                                          operation="ASSISTANT_TURN", cache_key=cache_key)
+            if longer is not None:
+                usage["input"] += longer["_usage"]["input"]
+                usage["output"] += longer["_usage"]["output"]
+                if longer.get("finish_reason") != "length":
+                    reply = longer
         calls = reply.get("tool_calls") or []
         content = (reply.get("content") or "").strip()
         message: dict[str, Any] = {"role": "assistant", "content": content or None}
@@ -1047,7 +1099,7 @@ def build_graph(turn: dict, java: JavaGateway, model: ChatModel):
             # Prod 2026-11-14: one chat plan in three had a day without lunch or dinner, a meal with
             # no venue or a night without a stay. One more round to finish it; the plan written so
             # far is kept as the draft in case that round comes back without one.
-            gaps = plan_gaps_of(final, map_rows, place_rows)
+            gaps = plan_gaps_of(final, map_rows, place_rows, trip.get("startDate"))
             if plan_check.worth_repair(gaps):
                 logger.info("assistant turn %s: plan incomplete, repair round: %s", turn.get("turnId"),
                             [(g["kind"], g["day"], g.get("meal")) for g in gaps])
@@ -1180,7 +1232,7 @@ def build_graph(turn: dict, java: JavaGateway, model: ChatModel):
         final = attach_mentioned_destinations(
             final, {d: names[d] for d in ids.get("destination", set()) if d in names})
         reply = clean_reply(final, allowed_places, state.get("usage") or {}, ids, map_rows, place_rows)
-        left = plan_gaps_of(final, map_rows, place_rows)
+        left = plan_gaps_of(final, map_rows, place_rows, trip.get("startDate"))
         if left:
             logger.info("assistant turn %s: plan sent with gaps (repaired=%s): %s", turn.get("turnId"),
                         bool(state.get("plan_repaired")), [(g["kind"], g["day"], g.get("meal")) for g in left])

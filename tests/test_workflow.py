@@ -32,8 +32,12 @@ class FakeJava:
         n = 14 if g == "FOOD_AND_DRINK" else 8 if g == "ATTRACTIONS" else 0
         return [java_row(i + (0 if g == "FOOD_AND_DRINK" else 100), g) for i in range(n)]
 
-    async def commit(self, items, description):
+    async def trending(self, d, groups):
+        return []
+
+    async def commit(self, items, description, destinations=None):
         self.committed = (items, description)
+        self.committed_destinations = destinations
         return {"tripId": "t"}
 
 
@@ -224,7 +228,7 @@ async def test_web_research_binds_only_the_cheap_model(monkeypatch):
     monkeypatch.setattr(workflow, "WebResearcher", NoopWebResearcher)
     await workflow.build_workflow(JOB, "tok")
 
-    assert prefixes == [("QUALITY_LLM", "CHEAP_LLM"), ("CHEAP_LLM",)]
+    assert sorted(prefixes) == sorted([("QUALITY_LLM", "CHEAP_LLM"), ("CHEAP_LLM",)])
 
 
 def test_research_input_uses_city_name_or_coordinates_when_destination_name_is_blank():
@@ -337,3 +341,94 @@ async def test_plan_payload_uses_short_refs(monkeypatch):
     assert not any("candidateId" in p or "placeId" in p or "sources" in p for p in payload["food"] + payload["activities"])
     # static rules come before the per-request profile so the prefix can be cached
     assert system.index("## Core planning rules") < system.index("## Traveller profile")
+
+
+MY_REGIONS = [
+    {"locationImageId": "00000000-0000-4000-8000-0000000000a1", "name": "Kuala Lumpur", "latitude": 3.139,
+     "longitude": 101.6869, "coverageRadiusKm": 35, "priority": 85, "placeCount": 900},
+    {"locationImageId": "00000000-0000-4000-8000-0000000000a2", "name": "Penang", "latitude": 5.37,
+     "longitude": 100.27, "coverageRadiusKm": 25, "priority": 72, "placeCount": 600},
+    {"locationImageId": "00000000-0000-4000-8000-0000000000a3", "name": "Kota Kinabalu", "latitude": 5.9804,
+     "longitude": 116.0735, "coverageRadiusKm": 70, "priority": 60, "placeCount": 0},
+]
+MY_JOB = {**JOB, "request": {**JOB["request"], "tripName": "Malaysia", "cityName": "Malaysia",
+                             "destinations": [{"name": "Malaysia", "latitude": 2.5, "longitude": 112.5,
+                                               "locationImageId": "77b0f7db-9f3b-4a9e-97a3-070f058124ca",
+                                               "startDate": "2026-12-01", "endDate": "2026-12-05"}]}}
+
+
+class CountryJava(FakeJava):
+    def __init__(self):
+        super().__init__()
+        self.searched = []
+
+    async def country_regions(self, location_image_id):
+        return MY_REGIONS if location_image_id == "77b0f7db-9f3b-4a9e-97a3-070f058124ca" else []
+
+    async def candidates(self, d, groups, limit):
+        self.searched.append((d["name"], d["latitude"], d["locationImageId"]))
+        return await super().candidates(d, groups, limit)
+
+
+class RouteLLM(FakeLLM):
+    def __init__(self, answer):
+        super().__init__()
+        self.answer = answer
+
+    async def json(self, system, payload, **kw):
+        if "You choose the cities" in system:
+            self.calls.append((system, payload))
+            return self.answer
+        return await super().json(system, payload, **kw)
+
+
+@pytest.mark.asyncio
+async def test_country_destination_is_planned_city_by_city(monkeypatch):
+    fake_java = CountryJava()
+    fake_llm = RouteLLM({"stops": [{"id": "r1", "days": 3}, {"id": "r2", "days": 2}]})
+    monkeypatch.setattr(workflow, "JavaClient", lambda job, token: fake_java)
+    monkeypatch.setattr(workflow, "CachedModel", lambda *a, **k: fake_llm)
+    monkeypatch.setattr(workflow, "WebResearcher", NoopWebResearcher)
+    graph = await workflow.build_workflow(MY_JOB, "tok")
+    await graph.ainvoke({"job": MY_JOB})
+
+    # the catalogue is searched around Kuala Lumpur and Penang, never the country's sea centre
+    assert {(n, lat) for n, lat, _ in fake_java.searched} == {("Kuala Lumpur, Malaysia", 3.139), ("Penang, Malaysia", 5.37)}
+    route_payload = fake_llm.calls[0][1]
+    assert [r["places"] for r in route_payload] == [900, 600, 0]
+    stays = fake_java.committed_destinations
+    assert [(s["name"], s["startDate"], s["endDate"]) for s in stays] == [
+        ("Kuala Lumpur, Malaysia", "2026-12-01", "2026-12-03"), ("Penang, Malaysia", "2026-12-04", "2026-12-05")]
+    items, _ = fake_java.committed
+    assert {i["dayNumber"] for i in items if i["type"] == "PLACE_VISIT"} >= {1, 4}
+
+
+@pytest.mark.asyncio
+async def test_country_route_falls_back_to_code_when_model_answer_is_unusable(monkeypatch):
+    fake_java = CountryJava()
+    fake_llm = RouteLLM({"stops": [{"id": "r1", "days": 9}]})   # days do not add up to 5
+    monkeypatch.setattr(workflow, "JavaClient", lambda job, token: fake_java)
+    monkeypatch.setattr(workflow, "CachedModel", lambda *a, **k: fake_llm)
+    monkeypatch.setattr(workflow, "WebResearcher", NoopWebResearcher)
+    graph = await workflow.build_workflow(MY_JOB, "tok")
+    await graph.ainvoke({"job": MY_JOB})
+
+    # code route: 5 days -> 2 stays, the region with no catalogue place is never picked
+    stays = fake_java.committed_destinations
+    assert [(s["name"], s["startDate"], s["endDate"]) for s in stays] == [
+        ("Kuala Lumpur, Malaysia", "2026-12-01", "2026-12-03"), ("Penang, Malaysia", "2026-12-04", "2026-12-05")]
+
+
+@pytest.mark.asyncio
+async def test_a_city_destination_is_not_split(monkeypatch):
+    fake_java = CountryJava()
+    fake_llm = RouteLLM(None)
+    monkeypatch.setattr(workflow, "JavaClient", lambda job, token: fake_java)
+    monkeypatch.setattr(workflow, "CachedModel", lambda *a, **k: fake_llm)
+    monkeypatch.setattr(workflow, "WebResearcher", NoopWebResearcher)
+    job = {**JOB, "request": {**JOB["request"], "destinations": [
+        {**JOB["request"]["destinations"][0], "locationImageId": "00000000-0000-4000-8000-0000000000ff"}]}}
+    graph = await workflow.build_workflow(job, "tok")
+    await graph.ainvoke({"job": job})
+    assert fake_java.committed_destinations is None
+    assert {n for n, _, _ in fake_java.searched} == {"Hà Nội"}

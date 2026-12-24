@@ -1,14 +1,14 @@
 """Turn the AI's itinerary JSON into commit items. The AI owns the plan; this module is only
 the safety net for what Java's commit endpoint would reject (unknown ids, reused places,
-bad/overlapping times) plus the two things product insists on: three meals a day and
-short descriptions. Nothing here re-plans."""
+bad/overlapping times) plus the things product insists on: three meals a day, short
+descriptions, and no stop planned while the place is closed. Nothing else here re-plans."""
 from __future__ import annotations
 import logging
 import re
 from datetime import date
 from typing import Any
-from .candidates import activity_category, is_food, meal_hint, pace_plan, row_key
-from .geo import WEEKDAYS, fmt_time, has_coords, haversine_km
+from .candidates import activity_category, diversity_key, is_food, meal_hint, pace_plan, row_key
+from .geo import WEEKDAYS, fmt_time, has_coords, haversine_km, is_open, open_windows
 from .scheduler import REST_KINDS, _rest_row, combined_score
 
 logger = logging.getLogger(__name__)
@@ -182,6 +182,126 @@ def _fix_overlaps(stops: list[_Stop], pace: dict) -> list[str]:
     return notes
 
 
+# A stop may lose at most this share of its planned time to fit the place's hours.
+MIN_STAY_SHARE = 0.6
+# How far a stop may move from the time the planner gave it before another place is the better fix.
+MAX_SHIFT_MINUTES = 180
+# A replacement further than this from the place it replaces breaks the day's route.
+REPLACEMENT_KM = 8.0
+
+
+def _is_fixed(stop: _Stop) -> bool:
+    """Rest blocks have no hours; what the user's own video named keeps its place and order."""
+    row = stop.row
+    return row.get("placeGroup") == "REST" or row.get("source") == "social" or bool(row.get("optionGroupId"))
+
+
+def _is_closed(row: dict, weekday: str, start: int, end: int) -> bool:
+    """Closed for so much of the slot that the visit fails. Unknown hours count as open."""
+    windows = open_windows(row.get("openHours"), weekday)
+    if windows is None:
+        return False
+    need = (end - start) * MIN_STAY_SHARE
+    return not any(s <= start and min(end, e) - start >= need for s, e in windows)
+
+
+def _open_slot(stop: _Stop, stops: list[_Stop], weekday: str, earliest: int, latest: int) -> tuple[int, int] | None:
+    """The slot nearest to the planned one where the place is open and nothing else is planned."""
+    length = stop.end - stop.start
+    need = max(20, int(length * MIN_STAY_SHARE))
+    low, high = earliest, latest
+    if stop.slot in MEAL_WINDOWS:  # lunch stays lunch
+        low, high = max(low, MEAL_WINDOWS[stop.slot][0]), min(high, MEAL_WINDOWS[stop.slot][1] + need)
+    best = None
+    for opens, closes in open_windows(stop.row.get("openHours"), weekday) or []:
+        free = [(max(low, opens), min(high, closes))]
+        for other in stops:
+            if other is stop:
+                continue
+            busy_from, busy_to = other.start - 10, other.end + 10
+            free = [part for a, b in free for part in ((a, min(b, busy_from)), (max(a, busy_to), b)) if part[1] > part[0]]
+        for a, b in free:
+            room = min(length, b - a)
+            if room < need:
+                continue
+            start = min(max(stop.start, a), b - room)
+            if abs(start - stop.start) <= MAX_SHIFT_MINUTES and (best is None or abs(start - stop.start) < abs(best[0] - stop.start)):
+                best = (start, start + room)
+    return best
+
+
+def _swap_partner(stop: _Stop, stops: list[_Stop], weekday: str) -> _Stop | None:
+    """Another sight of the day whose slot suits this one, and the other way round."""
+    if is_food(stop.row):
+        return None
+    for other in sorted(stops, key=lambda s: abs(s.start - stop.start)):
+        if other is stop or _is_fixed(other) or is_food(other.row):
+            continue
+        mine, theirs = stop.end - stop.start, other.end - other.start
+        if min(mine, theirs) < MIN_STAY_SHARE * max(mine, theirs):
+            continue
+        if not _is_closed(stop.row, weekday, other.start, other.end) and not _is_closed(other.row, weekday, stop.start, stop.end):
+            return other
+    return None
+
+
+def _open_replacement(stop: _Stop, rows: list[dict], used: set[str], weekday: str) -> dict | None:
+    """The best unused place of the same kind near by that is known to be open in the slot."""
+    kind, meals = diversity_key(stop.row), set(meal_hint(stop.row)) if is_food(stop.row) else set()
+    best, best_score = None, 0.0
+    for row in rows:
+        if row_key(row) in used or row.get("source") == "social" or diversity_key(row) != kind:
+            continue
+        if is_food(row) and meals and not meals & set(meal_hint(row)):
+            continue
+        if not has_coords(row) or not has_coords(stop.row):
+            continue
+        km = haversine_km(stop.row, row)
+        if km > REPLACEMENT_KM or is_open(row.get("openHours"), weekday, stop.start, stop.end) is not True:
+            continue
+        score = combined_score(row) - 0.04 * km
+        if best is None or score > best_score:
+            best, best_score = row, score
+    return best
+
+
+def _fix_closed(stops: list[_Stop], rows: list[dict], used: set[str], weekday: str, earliest: int, latest: int) -> list[str]:
+    """No stop stays planned at a time its place is known to be closed: it moves to the nearest
+    open gap, trades slots with another sight, gives way to an open place of the same kind, or
+    goes. The planner reads the hours too, but a prompt does not guarantee it kept to them."""
+    notes: list[str] = []
+    in_video_order = any(s.row.get("source") == "social" for s in stops)
+    for stop in list(stops):
+        if _is_fixed(stop) or not _is_closed(stop.row, weekday, stop.start, stop.end):
+            continue
+        title, at = stop.row["title"], fmt_time(stop.start)[:5]
+        slot = _open_slot(stop, stops, weekday, min(earliest, stop.start), latest)
+        partner = None if slot or in_video_order else _swap_partner(stop, stops, weekday)
+        replacement = None if slot or partner else _open_replacement(stop, rows, used, weekday)
+        if slot:
+            stop.start, stop.end = slot
+            stop.slot = _slot_of(stop.row, stop.start)
+            notes.append(f"{title} closed at {at}, moved to {fmt_time(stop.start)[:5]}")
+        elif partner:
+            stop.start, stop.end, partner.start, partner.end = partner.start, partner.end, stop.start, stop.end
+            for moved in (stop, partner):
+                moved.slot = _slot_of(moved.row, moved.start)
+            notes.append(f"{title} closed at {at}, swapped with {partner.row['title']}")
+        elif replacement:
+            used.discard(row_key(stop.row))
+            used.add(row_key(replacement))
+            stop.row, stop.description, stop.stay = replacement, replacement.get("description") or "", None
+            stop.slot = _slot_of(replacement, stop.start)
+            notes.append(f"{title} closed at {at}, replaced by {replacement['title']}")
+        else:
+            stops.remove(stop)
+            used.discard(row_key(stop.row))
+            notes.append(f"{title} closed at {at}, dropped")
+    if not in_video_order:
+        stops.sort(key=lambda s: s.start)
+    return notes
+
+
 def _ensure_meals(stops: list[_Stop], food_pool: list[dict], used: set[str], pace: dict, weekday: str,
                   locale: str) -> list[str]:
     notes: list[str] = []
@@ -198,16 +318,6 @@ def _ensure_meals(stops: list[_Stop], food_pool: list[dict], used: set[str], pac
             bonus = 0.3 if tag in (r.get("meals") or meal_hint(r)) else 0.0
             return combined_score(r) + bonus - 0.04 * km
 
-        pick = None
-        for r in sorted(food_pool, key=score, reverse=True):
-            key = row_key(r)
-            if key in used or "snack" in (r.get("meals") or meal_hint(r)):
-                continue
-            pick = r
-            break
-        if not pick:
-            notes.append(f"no food candidate left for {tag}")
-            continue
         # place it in the window, after whatever ends before the window opens
         start = MEAL_DEFAULT_START[meal]
         for s in stops:
@@ -215,6 +325,18 @@ def _ensure_meals(stops: list[_Stop], food_pool: list[dict], used: set[str], pac
                 start = max(start, s.end + 10)
         if start >= hi:
             start = lo + 15
+        pick = None
+        for r in sorted(food_pool, key=score, reverse=True):
+            key = row_key(r)
+            if key in used or "snack" in (r.get("meals") or meal_hint(r)):
+                continue
+            if _is_closed(r, weekday, start, start + pace["meal"]):
+                continue
+            pick = r
+            break
+        if not pick:
+            notes.append(f"no food candidate left for {tag}")
+            continue
         text = ("Bữa " + {"breakfast": "sáng", "lunch": "trưa", "dinner": "tối"}[tag] + " tại " + pick["title"]) if locale.startswith("vi") \
             else f"{tag.capitalize()} at {pick['title']}"
         stops.append(_Stop(pick, start, start + pace["meal"], text))
@@ -324,10 +446,15 @@ def materialize(ai: Any, rows: list[dict], day_numbers: list[int], dates: list[d
                     shift = first_day_start - s.start
                     s.start += shift
                     s.end += shift
+        earliest = first_day_start if (idx == 0 and first_day_start) else pace["start"]
+        closed_args = (rows, used, weekday, earliest, pace["end"])
         notes += [f"day {n}: {x}" for x in _fix_overlaps(stops, pace)]
+        notes += [f"day {n}: {x}" for x in _fix_closed(stops, *closed_args)]
         if fill_missing_meals:
             notes += [f"day {n}: {x}" for x in _ensure_meals(stops, food_pool, used, pace, weekday, locale)]
             notes += [f"day {n}: {x}" for x in _fix_overlaps(stops, pace)]
+            # An added meal can push a later stop past closing time.
+            notes += [f"day {n}: {x}" for x in _fix_closed(stops, *closed_args)]
         # No "Travel to …" rows inside a destination: the app draws every leg between two stops
         # itself (distance and time from the map), so a row per hop only doubled the list.
         for s in stops:

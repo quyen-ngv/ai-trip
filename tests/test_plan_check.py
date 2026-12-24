@@ -152,3 +152,30 @@ def test_repair_message_names_every_gap():
     assert "Day 1: no lunch (11:00-14:30)" in text and "Quảng trường Lâm Viên" in text
     assert "Ăn trưa gần đồi chè" in text and "Night of day 1" in text
     assert "SAME plan" in text
+
+
+class TestClosedStops:
+    ROWS = {"museum": {"name": "Bảo tàng Lâm Đồng", "kind": "sight", "types": ["MUSEUM"],
+                       "openHours": {"Monday": ["Closed"], "Tuesday": ["7:30 AM–5 PM"], "Wednesday": ["7:30 AM–5 PM"]}}}
+    PLAN = plan([stop("Bảo tàng Lâm Đồng", "14:00", "15:00", placeId="museum")])
+
+    def closed(self, start, p=None):
+        gaps = plan_check.plan_gaps(p or self.PLAN, self.ROWS, new_trip=False, trip_start=start)
+        return [g for g in gaps if g["kind"] == "CLOSED"]
+
+    def test_a_stop_on_the_closing_day_costs_a_round(self):
+        gaps = self.closed("2026-09-07")                     # a Monday
+        assert plan_check.worth_repair(gaps)
+        assert "closed at 14:00" in plan_check.repair_message(gaps)
+
+    def test_open_days_and_unknown_dates_pass(self):
+        assert self.closed("2026-09-08") == []
+        assert self.closed("2026-09-10") == []               # Thursday: hours unknown
+        assert self.closed(None) == []
+
+    def test_the_week_is_kept_for_the_check_and_hidden_from_the_model(self):
+        result, rows = {"places": [{"id": "m", "name": "Bảo tàng", "kind": "sight", "hours": "Closed",
+                                    "openHours": {"Monday": ["Closed"]}}]}, {}
+        plan_check.collect_place_rows(result, rows)
+        assert rows["m"]["openHours"] == {"Monday": ["Closed"]}
+        assert "openHours" not in result["places"][0] and result["places"][0]["hours"] == "Closed"

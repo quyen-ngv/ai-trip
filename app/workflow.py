@@ -25,6 +25,7 @@ from .candidates import (ALL_GROUPS, FOOD, bucket, diversity_key, group_budget, 
 from .geo import WEEKDAYS, haversine_km
 from .itinerary import (add_time_estimates, append_missing_social_items, apply_social_texts, materialize,
                         social_trip_text)
+from .country_route import expand_country_destinations
 from .llm import CachedModel
 from .prompts import (DEFAULT_DESCRIPTION_MAX_CHARS, KEY_DESCRIPTION_MAX_CHARS, build_itinerary_prompt,
                       build_select_prompt)
@@ -101,6 +102,14 @@ class JavaClient:
             logger.warning("trending fetch failed, planning without it: %s", e)
             return []
 
+    async def country_regions(self, location_image_id: str) -> list[dict]:
+        """The travel regions of a destination picked as a whole country; [] for any other one."""
+        async with httpx.AsyncClient(timeout=30) as c:
+            r = await c.get(self.root + "/country-regions", headers=self.headers,
+                            params={"locationImageId": location_image_id})
+            r.raise_for_status()
+            return r.json().get("data") or []
+
     async def resolve_candidates(self, d: dict, candidates: list[dict]) -> list[dict]:
         if not candidates:
             return []
@@ -125,8 +134,10 @@ class JavaClient:
             data = r.json() if r.content else {}
             return data.get("data") if isinstance(data, dict) else None
 
-    async def commit(self, items: list[dict], description: str) -> Any:
+    async def commit(self, items: list[dict], description: str, destinations: list[dict] | None = None) -> Any:
         body = {"attemptId": self.job["attemptId"], "items": items, "tripDescription": description}
+        if destinations:
+            body["destinations"] = destinations
         async with httpx.AsyncClient(timeout=90) as c:
             r = await c.post(self.root + "/commit", headers=self.headers, json=body)
             if r.status_code != 200:
@@ -353,17 +364,18 @@ async def build_workflow(job: dict[str, Any], token: str):
     java = JavaClient(job, token)
     req = job["request"]
     locale = "vi" if (job.get("locale") or "").lower().startswith("vi") else "en"
-    dests = req["destinations"]
+    research_model = CachedModel("CHEAP_LLM")
+    _validate_destinations(req["destinations"])  # fail fast, before any quota-costing LLM/candidate work
+    # A whole country (one centre point, often in the sea) becomes consecutive city stays.
+    dests = await expand_country_destinations(java, research_model, req, locale)
     pace = req.get("pace") or "BALANCED"
     selected = list(dict.fromkeys(normalize_group(g) for g in (req.get("placeGroups") or []) if g))
     query_groups = list(dict.fromkeys([g for g in selected if g in ALL_GROUPS] + [FOOD])) if selected else ALL_GROUPS
     first_start = date.fromisoformat(dests[0]["startDate"])
     total_days = (date.fromisoformat(dests[-1]["endDate"]) - first_start).days + 1
-    _validate_destinations(dests)                # fail fast, before any quota-costing LLM/candidate work
     dest_dates = _resolve_dest_dates(dests)      # handover days assigned to exactly one destination
     pace_start_minutes = pace_plan(pace)["start"]
     model = CachedModel("QUALITY_LLM", "CHEAP_LLM")
-    research_model = CachedModel("CHEAP_LLM")
 
     async def validate(s: State):
         await java.event("VALIDATING", 5, "ai_trip.validating")
@@ -677,7 +689,14 @@ async def build_workflow(job: dict[str, Any], token: str):
         items = strip_internal(finalize(s["items"], total_days))
         if not any(i["type"] != "TRANSPORT" for i in items):
             raise RuntimeError("No places available for this destination")
-        await java.commit(items, s["description"])
+        # A country split into cities is saved as those cities, so the trip map is not centred
+        # on the country's centre point.
+        stays = None
+        if any(d.get("countryLocationImageId") for d in dests):
+            stays = [{"name": d.get("name"), "locationImageId": d.get("locationImageId"),
+                      "latitude": d["latitude"], "longitude": d["longitude"],
+                      "startDate": d["startDate"], "endDate": d["endDate"]} for d in dests]
+        await java.commit(items, s["description"], stays)
         return s
 
     graph = StateGraph(State)
